@@ -50,7 +50,11 @@ _cache = {}  # url -> (timestamp, parsed dict)
 
 # ---------- 抓取與判斷 ----------
 def _get(url):
-    r = requests.get(url, headers=HEADERS, timeout=30)
+    headers = dict(HEADERS)
+    cookie = os.getenv("REC_COOKIE", "").strip()
+    if cookie:  # 登入後的 Cookie，只放在環境變數，不要寫進程式或 GitHub
+        headers["Cookie"] = cookie
+    r = requests.get(url, headers=headers, timeout=30)
     r.raise_for_status()
     r.encoding = "utf-8"
     return r.text
@@ -99,8 +103,33 @@ def _parse(url):
     return data
 
 
+UP_URL = os.getenv("UPSTASH_REDIS_REST_URL")
+UP_TOKEN = os.getenv("UPSTASH_REDIS_REST_TOKEN")
+SEEN_KEY = "reccessary:seen"
+
+
+def _up(cmd):
+    """對 Upstash Redis 送出一個指令（REST API，JSON 陣列格式）"""
+    r = requests.post(UP_URL, headers={"Authorization": f"Bearer {UP_TOKEN}"},
+                      json=cmd, timeout=15)
+    r.raise_for_status()
+    return r.json()["result"]
+
+
 def _load_seen():
+    if UP_URL and UP_TOKEN:  # 有設定外部資料庫就用它（不會因休眠而遺失）
+        return set(_up(["SMEMBERS", SEEN_KEY]) or [])
     return set(json.loads(SEEN_FILE.read_text())) if SEEN_FILE.exists() else set()
+
+
+def _save_seen(urls):
+    urls = list(urls)
+    if not urls:
+        return
+    if UP_URL and UP_TOKEN:
+        _up(["SADD", SEEN_KEY, *urls])
+    else:
+        SEEN_FILE.write_text(json.dumps(sorted(_load_seen() | set(urls))))
 
 
 def _fetch_many(urls):
@@ -153,7 +182,7 @@ def new_articles_since_last_check(chars_per_article: int = 2500) -> str:
     seen = _load_seen()
     first_run = not seen
     fresh = [u for u in urls if u not in seen]
-    SEEN_FILE.write_text(json.dumps(sorted(seen | set(urls))))
+    _save_seen(urls)
     if first_run:
         items = [a for a in _fetch_many(urls[:10]) if a["readable"]][:5]
         return "（首次使用，已記錄目前所有文章。以下是目前最新幾篇）\n\n" + _format(items, chars_per_article)
